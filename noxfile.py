@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import functools
+import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ from contextlib import ExitStack, contextmanager
 from difflib import unified_diff
 from functools import lru_cache
 from glob import glob
+from operator import contains
 from pathlib import Path
 from shlex import quote
 from typing import Any, Literal, Protocol
@@ -39,6 +42,8 @@ PYO3_GUIDE_SRC = PYO3_DIR / "guide" / "src"
 PYO3_GUIDE_TARGET = PYO3_TARGET / "guide"
 PYO3_DOCS_TARGET = PYO3_TARGET / "doc"
 FREE_THREADED_BUILD = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+
+Implementation = Literal["cpython", "pypy", "graalpy"]
 
 
 def _get_output(*args: str, env: dict[str, str] | None = None) -> str:
@@ -204,8 +209,10 @@ def test_py(session: nox.Session) -> None:
     for example in glob("pyo3-ffi/examples/*/noxfile.py"):
         _run(session, "nox", "-f", example, external=True)
 
-    for example in glob("examples/*/noxfile.py"):
-        if _is_no_std() and example.startswith("examples/setuptools-rust-starter"):
+    for example in glob("examples/templates/*/noxfile.py"):
+        if _is_no_std() and example.startswith(
+            "examples/templates/setuptools-rust-starter"
+        ):
             continue
         _run(session, "nox", "-f", example, *extra_args, external=True)
 
@@ -298,16 +305,101 @@ def clippy(session: nox.Session) -> bool:
         session.error("one or more jobs failed")
 
 
+@nox.session(name="verify-nostd", venv_backend="none")
+def verify_nostd(session: nox.Sesstion):
+    manifest_path = "examples/templates/maturin-starter-nostd/Cargo.toml"
+    args = [
+        "cargo",
+        "build",
+        f"--manifest-path={manifest_path}",
+        "--message-format=json-diagnostic-rendered-ansi",
+    ]
+
+    dylib_path: str | None = None
+    is_github_actions = _is_github_actions()
+    failed = False
+    if is_github_actions:
+        # Insert ::group:: at the start of nox's command line output
+        print("::group::", end="", flush=True, file=sys.stderr)
+    try:
+        env = os.environ.copy()
+        env["PYO3_WIP_NO_STD"] = "1"
+        stdout = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            env=env,
+        ).stdout
+        assert stdout is not None
+        for line in io.TextIOWrapper(stdout).readlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                print(line)
+                continue
+
+            try:
+                message = json.loads(line)
+                reason: str = message["reason"]
+
+                if reason == "compiler-message":
+                    print(message["message"]["rendered"])
+
+                elif reason == "compiler-artifact":
+                    this_manifest_path: str = message["manifest_path"]
+                    if not this_manifest_path.endswith(manifest_path):
+                        continue
+                    target_kinds: list[str] = message["target"]["kind"]
+                    if not contains(target_kinds, "cdylib"):
+                        continue
+                    filenames: list[str] = message["filenames"]
+                    if len(filenames) != 1:
+                        session.error(
+                            f"found multiple files for cdylib artifact: {filenames}",
+                        )
+                        return
+                    dylib_path = filenames[0]
+
+            except json.JSONDecodeError:
+                print(line)
+
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if is_github_actions:
+            print("::endgroup::", file=sys.stderr)
+            # Defer the error message until after the group to make them easier
+            # to find in the log
+            if failed:
+                command = " ".join(args)
+                print(f"::error::`{command}` failed", file=sys.stderr)
+
+    if dylib_path is None:
+        session.error("could not find path to compiled dylib artifact")
+        return
+
+    _run_cargo(
+        session, "run", "--manifest-path=pyo3-verify-nostd/Cargo.toml", "--", dylib_path
+    )
+
+
 def _clippy(
     session: nox.Session,
     *,
     env: dict[str, str] | None = None,
+    implementation: Implementation | None = None,
     version: tuple[int, int] | None = None,
     free_threaded: bool = FREE_THREADED_BUILD,
 ) -> bool:
     success = True
     env = env or os.environ
+    impl = implementation or platform.python_implementation()
+
     for feature_set in _get_feature_sets(version=version, free_threaded=free_threaded):
+        supports_embedding = impl == "CPython" and (
+            feature_set is None or "abi3t" not in feature_set
+        )
+        exclude = () if supports_embedding else ("--exclude=plugin_example",)
+
         try:
             _run_cargo(
                 session,
@@ -316,6 +408,7 @@ def _clippy(
                 *((f"--features={feature_set}",) if feature_set else ()),
                 "--all-targets",
                 "--workspace",
+                *exclude,
                 "--",
                 "--deny=warnings",
                 env=env,
@@ -368,11 +461,19 @@ def clippy_all(session: nox.Session) -> None:
     success = True
 
     def _clippy_with_config(
-        *, env: dict[str, str], version: tuple[int, int] | None, free_threaded: bool
+        *,
+        env: dict[str, str],
+        implementation: Implementation,
+        version: tuple[int, int] | None,
+        free_threaded: bool,
     ) -> None:
         nonlocal success
         success &= _clippy(
-            session, env=env, version=version, free_threaded=free_threaded
+            session,
+            env=env,
+            implementation=implementation,
+            version=version,
+            free_threaded=free_threaded,
         )
 
     _for_all_version_configs(session, _clippy_with_config)
@@ -387,12 +488,21 @@ def check_all(session: nox.Session) -> None:
     success = True
 
     def _check(
-        *, env: dict[str, str], version: tuple[int, int] | None, free_threaded: bool
+        *,
+        env: dict[str, str],
+        implementation: Implementation,
+        version: tuple[int, int] | None,
+        free_threaded: bool,
     ) -> None:
         nonlocal success
+        impl = implementation or platform.python_implementation()
         for feature_set in _get_feature_sets(
             version=version, free_threaded=free_threaded
         ):
+            supports_embedding = impl == "CPython" and (
+                feature_set is None or "abi3t" not in feature_set
+            )
+            exclude = () if supports_embedding else ("--exclude=plugin_example",)
             try:
                 _run_cargo(
                     session,
@@ -401,6 +511,7 @@ def check_all(session: nox.Session) -> None:
                     *((f"--features={feature_set}",) if feature_set else ()),
                     "--all-targets",
                     "--workspace",
+                    *exclude,
                     env=env,
                 )
             except Exception:
@@ -541,7 +652,9 @@ def test_emscripten(session: nox.Session):
         session,
         "bash",
         "-c",
-        f"source {emsdk_env} && cargo test {' '.join(quote(arg) for arg in session.posargs)}",
+        # FIXME: remove `--lib --tests` once `sMAIN_MODULE=2` above is dropped (this breaks the build for the
+        # `examples`; they are `cdylib` and have `sSIDE_MODULE` set).
+        f"source {emsdk_env} && cargo test --lib --tests {' '.join(quote(arg) for arg in session.posargs)}",
     )
 
 
@@ -656,7 +769,7 @@ def test_cross_compilation_windows(session: nox.Session):
         session,
         "build",
         "--manifest-path",
-        "examples/maturin-starter/Cargo.toml",
+        "examples/templates/maturin-starter/Cargo.toml",
         "--features",
         "abi3",
         "--target",
@@ -670,7 +783,7 @@ def test_cross_compilation_windows(session: nox.Session):
         "--cross-compiler",
         "clang",
         "--manifest-path",
-        "examples/maturin-starter/Cargo.toml",
+        "examples/templates/maturin-starter/Cargo.toml",
         "--features",
         "abi3",
         "--target",
@@ -684,7 +797,7 @@ def test_cross_compilation_windows(session: nox.Session):
         session,
         "build",
         "--manifest-path",
-        "examples/maturin-starter/Cargo.toml",
+        "examples/templates/maturin-starter/Cargo.toml",
         "--target",
         "x86_64-pc-windows-gnu",
         env=env,
@@ -696,7 +809,7 @@ def test_cross_compilation_windows(session: nox.Session):
         "--cross-compiler",
         "clang",
         "--manifest-path",
-        "examples/maturin-starter/Cargo.toml",
+        "examples/templates/maturin-starter/Cargo.toml",
         "--target",
         "x86_64-pc-windows-msvc",
         env=env,
@@ -1314,7 +1427,8 @@ def check_changelog(session: nox.Session):
 def set_msrv_package_versions(session: nox.Session):
     projects = (
         PYO3_DIR,
-        *(Path(p).parent for p in glob("examples/*/Cargo.toml")),
+        Path("examples/templates/maturin-starter-nostd"),
+        Path("examples/templates/meson-starter"),
         *(Path(p).parent for p in glob("pyo3-ffi/examples/*/Cargo.toml")),
     )
 
@@ -1687,7 +1801,9 @@ def update_ui_tests(session: nox.Session):
     )
 
 
-@nox.session(name="test-introspection")
+# We set the Python version here because PyO3 stub generation is version-sensitive
+# This version number should be kept in sync with the one of the pytests mypy, pyrefly and ty jobs
+@nox.session(name="test-introspection", python="3.15")
 def test_introspection(session: nox.Session):
     with tempfile.TemporaryDirectory() as stub_dir:
         session.install("maturin")
@@ -1720,22 +1836,72 @@ def test_introspection(session: nox.Session):
         for variant_lib_file in _introspection_library_variants(
             session, Path(lib_file), Path(stub_dir)
         ):
-            variant_stub_dir = Path(stub_dir) / variant_lib_file.stem
-            _run_cargo(
-                session,
-                "run",
-                "-p",
-                "pyo3-introspection",
-                "--",
-                str(variant_lib_file),
-                "pyo3_pytests",
-                str(variant_stub_dir),
+            _check_introspection_stubs(
+                session, variant_lib_file, Path(stub_dir) / variant_lib_file.stem
             )
-            _run(session, "ruff", "format", str(variant_stub_dir))
-            _ensure_directory_equals(variant_stub_dir, Path("pytests/stubs"))
         # The stubs only match a module built with the features used above, so this test
         # is skipped by the regular `pytests` session and runs here instead.
         _run(session, "pytest", "pytests/tests/test_stubs.py")
+
+
+@nox.session(name="test-introspection-wasm")
+def test_introspection_wasm(session: nox.Session):
+    """Checks the introspection of the pytests module built for Pyodide (requires emcc)"""
+    if shutil.which("emcc") is None:
+        session.error("emcc not found, please install and activate emsdk")
+    session.install("ruff")
+    target = "wasm32-unknown-emscripten"
+    release = os.environ.get("CARGO_BUILD_PROFILE") == "release"
+    _run(session, "rustup", "target", "add", target, external=True)
+    python_version = session.run(
+        "python",
+        "-c",
+        "import sys; print('{}.{}'.format(*sys.version_info))",
+        silent=True,
+    ).strip()
+    _run_cargo(
+        session,
+        "build",
+        "-p",
+        "pyo3-pytests",
+        "--features",
+        "experimental-async,experimental-inspect",
+        "--target",
+        target,
+        *(("--release",) if release else ()),
+        env={
+            "PYO3_CROSS_PYTHON_VERSION": python_version,
+            "PYO3_BUILD_EXTENSION_MODULE": "1",
+        },
+    )
+    target_dir = json.loads(
+        _get_output("cargo", "metadata", "--format-version=1", "--no-deps")
+    )["target_directory"]
+    lib_file = (
+        Path(target_dir)
+        / target
+        / ("release" if release else "debug")
+        / "pyo3_pytests.wasm"
+    )
+    with tempfile.TemporaryDirectory() as stub_dir:
+        _check_introspection_stubs(session, lib_file, Path(stub_dir))
+
+
+def _check_introspection_stubs(
+    session: nox.Session, lib_file: Path, stub_dir: Path
+) -> None:
+    _run_cargo(
+        session,
+        "run",
+        "-p",
+        "pyo3-introspection",
+        "--",
+        str(lib_file),
+        "pyo3_pytests",
+        str(stub_dir),
+    )
+    _run(session, "ruff", "format", str(stub_dir))
+    _ensure_directory_equals(stub_dir, Path("pytests/stubs"))
 
 
 def _introspection_library_variants(
@@ -1973,7 +2139,12 @@ def _run_cargo_test(
 
 class Job(Protocol):
     def __call__(
-        self, *, env: dict[str, str], version: tuple[int, int], free_threaded: bool
+        self,
+        *,
+        env: dict[str, str],
+        implementation: Implementation,
+        version: tuple[int, int],
+        free_threaded: bool,
     ) -> None: ...
 
 
@@ -1987,7 +2158,12 @@ def _for_all_version_configs(session: nox.Session, job: Job) -> None:
             config_file.set(implementation, version)
             major_minor = tuple[int, int](map(int, version.strip("t").split(".")))
             free_threaded = version.endswith("t")
-            job(env=env, version=major_minor, free_threaded=free_threaded)
+            job(
+                env=env,
+                implementation=implementation,
+                version=major_minor,
+                free_threaded=free_threaded,
+            )
 
         for version in PY_VERSIONS:
             _job_with_config("CPython", version)

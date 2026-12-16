@@ -28,6 +28,14 @@ foreach i : range(MINIMUM_SUPPORTED_VERSION_MINOR, STABLE_ABI_MAX_MINOR + 2)
   extra_args += ['--check-cfg', f'cfg(Py_3_@i@)']
 endforeach
 
+# Allow 'PyPy_X_Y' cfgs for known PyPy versions
+KNOWN_PYPY_VERSIONS = [[8, 1]]
+foreach v : KNOWN_PYPY_VERSIONS
+  major = v[0]
+  minor = v[1]
+  extra_args += ['--check-cfg', f'cfg(PyPy_@major@_@minor@)']
+endforeach
+
 # `pyo3_dll` carries the detected Python DLL name (for example `python312`,
 # `libpypy3.12-c` or `python-native`). Accept any value so that DLLs of future
 # Python versions do not need a hard-coded list.
@@ -70,6 +78,17 @@ is_pypy = implementation == 'pypy'
 is_graalpy = implementation == 'graalpy'
 if is_pypy
   extra_args += ['--cfg', 'PyPy']
+  pypy_version = run_command(
+    py, '-c', 'import sys; print("{}.{}".format(*sys.pypy_version_info[:2]))',
+    check : true,
+  ).stdout().strip()
+  foreach v : KNOWN_PYPY_VERSIONS
+    major = v[0]
+    minor = v[1]
+    if pypy_version.version_compare(f'>=@major@.@minor@')
+      extra_args += ['--cfg', f'PyPy_@major@_@minor@']
+    endif
+  endforeach
 elif is_graalpy
   extra_args += ['--cfg', 'GraalPy']
 elif implementation != 'cpython'

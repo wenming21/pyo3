@@ -342,6 +342,7 @@
 
 #[macro_use]
 extern crate alloc;
+#[cfg(wip_feature_std)]
 extern crate std;
 
 pub use crate::class::*;
@@ -455,6 +456,12 @@ pub use crate::conversions::*;
 pub use pyo3_macros::{
     FromPyObject, IntoPyObject, IntoPyObjectRef, pyfunction, pymethods, pymodule,
 };
+
+#[cfg(all(feature = "macros", feature = "experimental-inspect"))]
+pub use pyo3_macros::pyprotocol;
+#[cfg(all(feature = "macros", feature = "experimental-inspect"))]
+#[doc(hidden)]
+pub use pyo3_macros::type_hint_literal_value;
 
 /// A proc macro used to expose Rust structs and fieldless enums as Python objects.
 ///
